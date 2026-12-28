@@ -16,6 +16,8 @@ jobs:
       - name: Build
         run: |
           cargo build --release
+          # A PC without the Visual C++ package couldn't open a build that needs this file.
+          if (Select-String -Path target/release/Earshot.exe -Pattern 'VCRUNTIME140' -Quiet) { throw 'the C runtime is not built in' }
           mkdir dist
           copy target/release/Earshot.exe dist/Earshot.exe
           copy target/release/Earshot.exe dist/Earshot-Setup.exe
