@@ -1,0 +1,4 @@
+target/
+art/out/
+art/render
+__pycache__/

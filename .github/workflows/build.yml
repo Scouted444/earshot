@@ -1,0 +1,54 @@
+name: build
+on:
+  push: { branches: [main] }
+  pull_request:
+  workflow_dispatch:
+permissions: { contents: write }
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Test the connection logic
+        run: cargo test --lib
+      - name: Build
+        run: |
+          cargo build --release
+          mkdir dist
+          copy target/release/Earshot.exe dist/Earshot.exe
+          copy target/release/Earshot.exe dist/Earshot-Setup.exe
+
+      # Install it, open it and remove it again on this machine, the way a person would.
+      - name: Try the installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $app = "$env:LOCALAPPDATA\Programs\Earshot\Earshot.exe"
+          $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Earshot.lnk"
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Earshot'
+          $p = Start-Process dist\Earshot-Setup.exe --silent -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content "$env:APPDATA\Earshot\log.txt"; throw "install returned $($p.ExitCode)" }
+          foreach ($x in $app, $menu, $key) { if (!(Test-Path $x)) { throw "missing after install: $x" } }
+          $run = Start-Process $app -PassThru; Start-Sleep 8
+          if ($run.HasExited) { throw "the app closed by itself, code $($run.ExitCode)" }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $i = New-Object Drawing.Bitmap $b.Width, $b.Height
+          try { [Drawing.Graphics]::FromImage($i).CopyFromScreen(0, 0, 0, 0, $i.Size); $i.Save("$pwd\screen.png") } catch { Write-Host "no screenshot: $_" }
+          Get-Content "$env:APPDATA\Earshot\log.txt"
+          Start-Process $app '--uninstall --silent' -Wait; Start-Sleep 10
+          foreach ($x in $app, $menu, $key) { if (Test-Path $x) { Get-Content "$env:APPDATA\Earshot\log.txt"; throw "left behind: $x" } }
+          Write-Host 'Installed, ran and removed cleanly.'
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with: { name: Earshot, path: "dist\nscreen.png", if-no-files-found: ignore }
+      - name: Publish release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        shell: bash
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          gh release create "v$v-build.${{ github.run_number }}" dist/Earshot-Setup.exe dist/Earshot.exe --target "$GITHUB_SHA" --latest \
+            --title "Earshot $v (build ${{ github.run_number }})" \
+            --notes "Download **Earshot-Setup.exe** and open it. **Earshot.exe** is the same app without installing."
