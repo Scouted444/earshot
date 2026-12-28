@@ -9,7 +9,9 @@ use windows::Win32::{Foundation::*, System::{Com::*, Threading::{CreateMutexW, W
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The administrator copy: does its one job and leaves.
-    if let Some(v) = args.iter().find_map(|a| a.strip_prefix("--keep-awake=")) { std::process::exit(match v { "on" => power::apply(true), "off" => power::apply(false), _ => 1 }); }
+    let want = |k: &str| args.iter().find_map(|a| a.strip_prefix(k)).map(|v| v == "on");
+    let (awake, codec) = (want("--keep-awake="), want("--plain-codec="));
+    if awake.is_some() || codec.is_some() { let a = awake.map_or(0, power::apply); let c = codec.map_or(0, power::apply_codec); std::process::exit(if a != 0 { a } else { c }); }
     if let Some(a) = args.iter().find_map(|a| a.strip_prefix("--hands-free=")) { std::process::exit(match u64::from_str_radix(a, 16) { Ok(a) if a != 0 && a >> 48 == 0 && bt::hands_free_on(a) => 0, _ => 1 }); }
     unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE); let _ = SetCurrentProcessExplicitAppUserModelID(w!("Scouted444.Earshot")); }
     // The download is one file. Named "Setup" it installs; anywhere else it just runs.

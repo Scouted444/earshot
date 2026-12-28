@@ -33,7 +33,7 @@ const CARD_WIN: (f32, f32) = (432.0, 480.0);
 const SET_W: f32 = 480.0;
 
 struct Card { wnd: HWND, surf: Option<Surface>, scale: f32, pos: POINT, open: bool, opened: Instant, closing: Option<Instant>, auto: bool, touched: Instant, hero: f32, hot: Vec<Hot>, over: Option<Act>, tracking: bool }
-struct Panel { wnd: HWND, surf: Option<Surface>, scale: f32, scroll: f32, height: f32, hot: Vec<Hot>, over: Option<Act>, down: Option<Act>, focus: Option<usize>, keys: bool, knobs: [f32; 8], tracking: bool, view_h: f32 }
+struct Panel { wnd: HWND, surf: Option<Surface>, scale: f32, scroll: f32, height: f32, hot: Vec<Hot>, over: Option<Act>, down: Option<Act>, focus: Option<usize>, keys: bool, knobs: [f32; 9], tracking: bool, view_h: f32 }
 struct App { main: HWND, inst: HINSTANCE, g: Gfx, s: Snapshot, shared: Arc<Mutex<Snapshot>>, tx: Sender<Cmd>, card: Card, set: Panel, last: Instant, tray_added: bool, taskbar_msg: u32, icon: HICON, card_closed_at: u64 }
 
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
@@ -41,8 +41,8 @@ thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 /// happens the inner call is skipped rather than touching half-updated state.
 fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> { APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f))) }
 
-fn on(s: &Snapshot, o: Opt) -> bool { let c = &s.set; match o { Opt::Keep => c.keep, Opt::Unfreeze => c.unfreeze && c.keep, Opt::Reconnect => c.reconnect, Opt::Mic => c.mic, Opt::Switch => c.switch, Opt::Card => c.card, Opt::Awake => s.awake, Opt::Startup => s.startup } }
-const OPTS: [Opt; 8] = [Opt::Keep, Opt::Unfreeze, Opt::Reconnect, Opt::Awake, Opt::Mic, Opt::Switch, Opt::Card, Opt::Startup];
+fn on(s: &Snapshot, o: Opt) -> bool { let c = &s.set; match o { Opt::Keep => c.keep, Opt::Unfreeze => c.unfreeze && c.keep, Opt::Reconnect => c.reconnect, Opt::Mic => c.mic, Opt::Switch => c.switch, Opt::Card => c.card, Opt::Awake => s.awake, Opt::Plain => s.plain, Opt::Startup => s.startup } }
+const OPTS: [Opt; 9] = [Opt::Keep, Opt::Unfreeze, Opt::Reconnect, Opt::Awake, Opt::Plain, Opt::Mic, Opt::Switch, Opt::Card, Opt::Startup];
 
 fn status_text(s: &Snapshot) -> String {
     if let (Status::Connected, None, Some(u)) = (s.status, s.note, &s.mic_user) { return format!("{} is using the mic", u.chars().take(24).collect::<String>()); }
@@ -169,7 +169,7 @@ fn draw_settings(g: &Gfx, s: &Snapshot, t: &Theme, p: &Panel, hot: &mut Vec<Hot>
         let hs: Vec<f32> = rows.iter().map(|q| if q.2.is_empty() { 48.0 } else { (38.0 + g.para_height(q.2, tw, 12.0) + 11.0).round() }).collect();
         g.rect(r(x, *y, w, hs.iter().sum()), 14.0, t.card);
         for (i, (q, h)) in rows.iter().zip(&hs).enumerate() {
-            let live = !(q.0 == Opt::Unfreeze && !s.set.keep) && !(q.0 == Opt::Awake && s.power_busy); let fade = if live { 1.0 } else { 0.42 };
+            let live = !(q.0 == Opt::Unfreeze && !s.set.keep) && !(matches!(q.0, Opt::Awake | Opt::Plain) && s.power_busy); let fade = if live { 1.0 } else { 0.42 };
             g.text(q.1, x + 16.0, *y + if q.2.is_empty() { 14.5 } else { 11.5 }, tw, 14.0, Weight::Medium, Align::Left, t.text.a(fade));
             if !q.2.is_empty() { g.para(q.2, x + 16.0, *y + 33.0, tw, 12.0, t.soft.a(fade)); }
             let k = p.knobs[OPTS.iter().position(|o| *o == q.0).unwrap()]; let sw = r(x + w - 16.0 - 44.0, *y + if q.2.is_empty() { 11.0 } else { 13.0 }, 44.0, 26.0);
@@ -185,7 +185,7 @@ fn draw_settings(g: &Gfx, s: &Snapshot, t: &Theme, p: &Panel, hot: &mut Vec<Hot>
     if !s.all_fixed() {
         let b = r(x, y, w, 64.0); g.rect(b, 14.0, if over(Act::FixAll) { blend(BLUE, rgb(0), 0.10) } else { BLUE });
         g.text("Turn on every fix", b.x + 16.0, b.y + 12.0, w - 32.0, 15.0, Weight::Bold, Align::Left, rgb(0xFFFFFF));
-        g.text(if s.awake { "Your microphone setting stays as it is." } else { "Windows will ask for permission. Your microphone setting stays as it is." }, b.x + 16.0, b.y + 34.0, w - 32.0, 12.0, Weight::Regular, Align::Left, Col(0xFFFFFF, 0.85));
+        g.text("Windows will ask for permission. Restart your PC afterwards.", b.x + 16.0, b.y + 34.0, w - 32.0, 12.0, Weight::Regular, Align::Left, Col(0xFFFFFF, 0.85));
         hot.push(Hot { at: b, act: Act::FixAll, rad: 14.0 }); y += 76.0;
     }
     group(&mut y, &[
@@ -193,6 +193,7 @@ fn draw_settings(g: &Gfx, s: &Snapshot, t: &Theme, p: &Panel, hot: &mut Vec<Hot>
         (Opt::Unfreeze, "Restart sound when it freezes", "For when they show as connected but nothing plays."),
         (Opt::Reconnect, "Reconnect after a drop", "Leaves them alone if they\u{2019}re in the case or in use by your phone."),
         (Opt::Awake, "Keep Bluetooth awake", "Stops Windows cutting power to the Bluetooth radio. Needs administrator permission."),
+        (Opt::Plain, "Use the simpler sound format", if s.restart { "Restart your PC to finish changing this." } else { "Sends SBC instead of AAC, which some Bluetooth adapters can\u{2019}t keep steady with AirPods. Needs administrator permission and a restart." }),
         (Opt::Mic, "Use the AirPods microphone", if s.mic_blocked { "Windows has their microphone switched off. Turn this off and on again to fix it." } else { "Works in calls and voice chat. While an app is using it, Bluetooth drops the sound to call quality, then goes back to stereo." }),
     ], hot);
 
@@ -384,7 +385,7 @@ impl App {
     /// Move the switch right away; the engine confirms (or corrects) it a moment later.
     fn preview(&mut self, o: Opt, v: bool) {
         let c: &mut Settings = &mut self.s.set;
-        match o { Opt::Keep => c.keep = v, Opt::Unfreeze => c.unfreeze = v, Opt::Reconnect => c.reconnect = v, Opt::Mic => c.mic = v, Opt::Switch => c.switch = v, Opt::Card => c.card = v, Opt::Startup => self.s.startup = v, Opt::Awake => self.s.power_busy = true }
+        match o { Opt::Keep => c.keep = v, Opt::Unfreeze => c.unfreeze = v, Opt::Reconnect => c.reconnect = v, Opt::Mic => c.mic = v, Opt::Switch => c.switch = v, Opt::Card => c.card = v, Opt::Startup => self.s.startup = v, Opt::Awake | Opt::Plain => self.s.power_busy = true }
         unsafe { SetTimer(Some(self.set.wnd), 2, 10, None); }
     }
     fn refresh(&mut self) {
@@ -518,7 +519,7 @@ pub fn run(shared: Arc<Mutex<Snapshot>>, tx: Sender<Cmd>, quiet: bool, start: im
         let app = App {
             main, inst, g, s: first, shared, tx, last: t, tray_added: false, taskbar_msg: RegisterWindowMessageW(w!("TaskbarCreated")), icon: HICON::default(), card_closed_at: 0,
             card: Card { wnd: card, surf: None, scale: 1.0, pos: POINT::default(), open: false, opened: t, closing: None, auto: false, touched: t, hero: 0.0, hot: vec![], over: None, tracking: false },
-            set: Panel { wnd: set, surf: None, scale: 1.0, scroll: 0.0, height: 0.0, hot: vec![], over: None, down: None, focus: None, keys: false, knobs: [0.0; 8], tracking: false, view_h: 0.0 },
+            set: Panel { wnd: set, surf: None, scale: 1.0, scroll: 0.0, height: 0.0, hot: vec![], over: None, down: None, focus: None, keys: false, knobs: [0.0; 9], tracking: false, view_h: 0.0 },
         };
         let _ = app.inst;
         APP.with(|a| *a.borrow_mut() = Some(app));
@@ -548,7 +549,7 @@ pub fn shots(dir: &str) -> Result<()> {
     for (i, s) in state.iter().enumerate() { if let Some(h) = tray_glyph(s) { unsafe { for (j, n) in [16, 24, 32, 48].into_iter().enumerate() { let _ = DrawIconEx(f.dc, 8 + i as i32 * 160 + j as i32 * 36, 12, h, n, n, 0, None, DI_NORMAL); } } } }
     save("tray", &f, None);
     crate::install::shots(&g, k, &save)?;
-    let mut set = Panel { wnd: HWND::default(), surf: None, scale: k, scroll: 0.0, height: 0.0, hot: vec![], over: None, down: None, focus: None, keys: false, knobs: [0.0; 8], tracking: false, view_h: 0.0 };
+    let mut set = Panel { wnd: HWND::default(), surf: None, scale: k, scroll: 0.0, height: 0.0, hot: vec![], over: None, down: None, focus: None, keys: false, knobs: [0.0; 9], tracking: false, view_h: 0.0 };
     let log = vec![
         Entry { when: [2026, 12, 27, 19, 42], cause: Cause::LinkLost, back_ms: Some(4200), open: false, weak: true },
         Entry { when: [2026, 12, 27, 18, 5], cause: Cause::Froze, back_ms: Some(6800), open: false, weak: false },
@@ -562,7 +563,7 @@ pub fn shots(dir: &str) -> Result<()> {
             let f = Surface::new((CARD_WIN.0 * k) as i32, (CARD_WIN.1 * k) as i32)?; let hot = RefCell::new(vec![]);
             g.draw(&f, k, None, |g| draw_card(g, &s, &t, None, pos, &mut hot.borrow_mut())); save(&format!("card_{n}_{tn}"), &f, Some(bg));
         }
-        for (n, s) in [("new", base.clone()), ("done", Snapshot { awake: true, log: log.clone(), ..base.clone() }), ("blocked", Snapshot { mic_blocked: true, ..base.clone() })] {
+        for (n, s) in [("new", base.clone()), ("done", Snapshot { awake: true, plain: true, restart: true, log: log.clone(), ..base.clone() }), ("blocked", Snapshot { mic_blocked: true, ..base.clone() })] {
             for (i, o) in OPTS.iter().enumerate() { set.knobs[i] = on(&s, *o) as u8 as f32; }
             let h = std::cell::Cell::new(0.0); let hot = RefCell::new(vec![]); let probe = Surface::new(8, 8)?; g.draw(&probe, k, None, |g| h.set(draw_settings(g, &s, &t, &set, &mut hot.borrow_mut())));
             let f = Surface::new((SET_W * k) as i32, (h.get() * k) as i32)?; g.draw(&f, k, Some(t.page), |g| { draw_settings(g, &s, &t, &set, &mut hot.borrow_mut()); }); save(&format!("settings_{n}_{tn}"), &f, None);

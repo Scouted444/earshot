@@ -78,8 +78,29 @@ fn device_power(names: &[String], allow: bool) -> Result<Vec<String>> {
     Ok(changed)
 }
 
+const CODEC: &str = r"SYSTEM\CurrentControlSet\Services\BthA2dp\Parameters";
+/// True when Windows is set to send plain SBC sound instead of AAC.
+pub fn plain_codec() -> bool { reg_dword(HKEY_LOCAL_MACHINE, CODEC, "BluetoothAacEnable") == Some(0) }
+/// Some Bluetooth adapters can't keep AAC in step with AirPods and the sound breaks up or stops.
+/// Runs in the administrator copy; takes effect after the PC restarts.
+pub fn apply_codec(plain: bool) -> i32 {
+    let hk = HKEY_LOCAL_MACHINE;
+    if plain {
+        if reg_dword(hk, KEY, "PlainCodec") != Some(1) {
+            let was = reg_dword(hk, CODEC, "BluetoothAacEnable");
+            if !reg_set(hk, KEY, "AacBefore", was.map_or(Reg::Gone, Reg::Num)) || !reg_set(hk, KEY, "PlainCodec", Reg::Num(1)) { return 2; }
+        }
+        if reg_set(hk, CODEC, "BluetoothAacEnable", Reg::Num(0)) { 0 } else { 2 }
+    } else {
+        let was = reg_dword(hk, KEY, "AacBefore").filter(|v| *v != 0);
+        let ok = reg_set(hk, CODEC, "BluetoothAacEnable", was.map_or(Reg::Gone, Reg::Num));
+        for n in ["AacBefore", "PlainCodec"] { reg_set(hk, KEY, n, Reg::Gone); }
+        if ok { 0 } else { 2 }
+    }
+}
+
 /// True if this app has changed the power settings and not put them back.
-pub fn changed() -> bool { reg_dword(HKEY_LOCAL_MACHINE, KEY, "KeepAwake") == Some(1) }
+pub fn changed() -> bool { reg_dword(HKEY_LOCAL_MACHINE, KEY, "KeepAwake") == Some(1) || reg_dword(HKEY_LOCAL_MACHINE, KEY, "PlainCodec") == Some(1) }
 
 /// True while the fix is in place, including after a switch of power plan.
 pub fn awake() -> bool {

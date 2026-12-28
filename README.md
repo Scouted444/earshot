@@ -24,9 +24,10 @@ settings it changed.
 | Problem | Fix |
 | --- | --- |
 | Windows closes the sound link after a quiet spell and clips the next sound | Plays silence to hold it open, and lets go after 5 silent minutes so the PC can sleep |
-| Still "connected", but the sound has frozen | Notices the output clock has stopped and resets the link, up to 3 times in 5 minutes |
+| Still "connected", but the sound has frozen | Notices when the output stops, or when the buds report nothing is arriving, and starts the connection over, up to 3 times in 5 minutes |
 | The connection drops | Reconnects with growing pauses, then waits up to 30 minutes for them to come back in range |
 | Windows powers down the Bluetooth radio | Turns that off (needs administrator permission once; switching it off restores your old settings) |
+| Some Bluetooth adapters can't keep AAC sound steady with AirPods | Switches Windows to SBC (needs administrator permission and a restart; switching it off puts AAC back) |
 | They connect with sound but no microphone | Asks Windows for the microphone again, then restarts the link once nothing is playing |
 | You can't tell which app switched them to call quality | The card names the app using the mic |
 | Something it can't detect | **Reset sound** on the card or the tray menu |

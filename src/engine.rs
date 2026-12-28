@@ -21,15 +21,15 @@ impl Default for Settings { fn default() -> Self { Self { keep: true, unfreeze: 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Snapshot {
     pub status: Status, pub name: String, pub model: String, pub kind: Kind, pub art: Art, pub battery: Battery, pub in_case: bool,
-    pub set: Settings, pub awake: bool, pub power_busy: bool, pub radio_busy: bool, pub startup: bool, pub mic_user: Option<String>, pub mic_blocked: bool, pub note: Option<&'static str>, pub log: Vec<Entry>,
+    pub set: Settings, pub awake: bool, pub power_busy: bool, pub radio_busy: bool, pub startup: bool, pub plain: bool, pub restart: bool, pub mic_user: Option<String>, pub mic_blocked: bool, pub note: Option<&'static str>, pub log: Vec<Entry>,
 }
 impl Default for Snapshot {
-    fn default() -> Self { Self { status: Status::NoDevice, name: "AirPods".into(), model: String::new(), kind: Kind::Buds, art: Art::Buds, battery: Battery::default(), in_case: false, set: Settings::default(), awake: false, power_busy: false, radio_busy: false, startup: false, mic_user: None, mic_blocked: false, note: None, log: vec![] } }
+    fn default() -> Self { Self { status: Status::NoDevice, name: "AirPods".into(), model: String::new(), kind: Kind::Buds, art: Art::Buds, battery: Battery::default(), in_case: false, set: Settings::default(), awake: false, power_busy: false, radio_busy: false, startup: false, plain: false, restart: false, mic_user: None, mic_blocked: false, note: None, log: vec![] } }
 }
-impl Snapshot { pub fn all_fixed(&self) -> bool { self.set.keep && self.set.unfreeze && self.set.reconnect && self.awake } }
+impl Snapshot { pub fn all_fixed(&self) -> bool { self.set.keep && self.set.unfreeze && self.set.reconnect && self.awake && self.plain } }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Opt { Keep, Unfreeze, Reconnect, Mic, Switch, Card, Awake, Startup }
+pub enum Opt { Keep, Unfreeze, Reconnect, Mic, Switch, Card, Awake, Plain, Startup }
 #[derive(Clone, Copy, Debug)]
 pub enum Cmd { Connect, Disconnect, Set(Opt, bool), FixAll, ResetSound, MicDone(bool), Pinned, RestartRadio, RadioDone(bool), PowerDone(bool), Watching(bool), Refresh, Woke, ClearLog, Quit }
 
@@ -42,6 +42,12 @@ pub fn record(what: &str) {
     let p = folder().join("log.txt"); let l = local();
     if std::fs::metadata(&p).is_ok_and(|m| m.len() > 400_000) { let _ = std::fs::rename(&p, folder().join("log-older.txt")); }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) { let _ = write!(f, "{:04}-{:02}-{:02} {:02}:{:02}:{:02}  {what}\r\n", l.wYear, l.wMonth, l.wDay, l.wHour, l.wMinute, l.wSecond); }
+}
+/// Windows only reads the codec setting when it starts. True while a change is waiting for that.
+fn codec_waiting() -> bool {
+    let up = now() / 1000; let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let changed: u64 = std::fs::read_to_string(folder().join("codec-changed.txt")).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    changed != 0 && changed > t.saturating_sub(up)
 }
 pub fn log_path() -> PathBuf { folder().join("log.txt") }
 fn result<T>(r: &windows::core::Result<T>) -> String { match r { Ok(_) => "accepted".into(), Err(e) => format!("refused, {:#010x} {}", e.code().0, e.message().trim()) } }
@@ -85,7 +91,7 @@ struct Engine {
     list: Vec<bt::Device>, dev: Option<bt::Device>, listed_at: u64, radio: bool,
     dog: Watchdog, scan: Option<bt::Scanner>, watching: bool, watch_since: u64, last_burst: u64, audio_since: u64,
     connecting_until: u64, note_until: u64, was_default: bool, mic_failed: bool, first: bool, last_tick: u64, awake_at: u64,
-    mic_live: Option<String>, mic_roles: (bool, bool), mic_steady: u32, mic_was: Option<String>, traced: (bool, bool, bool, Option<Status>, i32),
+    heard_playing: u64, deaf_from: Option<u64>, knows_playing: bool, mic_live: Option<String>, mic_roles: (bool, bool), mic_steady: u32, mic_was: Option<String>, traced: (bool, bool, bool, Option<Status>, i32),
     hold: &'static Hold, en: windows::Win32::Media::Audio::IMMDeviceEnumerator,
 }
 
@@ -94,12 +100,12 @@ pub fn run(ui: isize, shared: Arc<Mutex<Snapshot>>, tx: Sender<Cmd>, rx: Receive
     let en = loop { match audio::enumerator() { Ok(e) => break e, Err(_) => sleep(2000) } };
     let hold: &'static Hold = Box::leak(Box::default());
     std::thread::spawn(move || audio::hold_thread(hold));
-    let s = Snapshot { set: Settings::load(), log: load_log(), awake: power::awake(), startup: reg_string(HKEY_CURRENT_USER, RUN, "Earshot").is_some(), ..Default::default() };
+    let s = Snapshot { set: Settings::load(), log: load_log(), awake: power::awake(), plain: power::plain_codec(), startup: reg_string(HKEY_CURRENT_USER, RUN, "Earshot").is_some(), ..Default::default() };
     // If the app was moved, point the startup entry at where it is now.
     if s.startup { reg_set(HKEY_CURRENT_USER, RUN, "Earshot", Reg::Text(&startup_line())); }
-    let mut e = Engine { ui, shared, tx, s, list: vec![], dev: None, listed_at: 0, radio: true, dog: Watchdog::new(), scan: bt::Scanner::new().ok(), watching: false, watch_since: 0, last_burst: 0, audio_since: 0, connecting_until: 0, note_until: 0, was_default: false, mic_failed: false, first: true, last_tick: now(), awake_at: 0, mic_live: None, mic_roles: (false, false), mic_steady: 0, mic_was: None, traced: (false, false, false, None, 0), hold, en };
+    let mut e = Engine { ui, shared, tx, s, list: vec![], dev: None, listed_at: 0, radio: true, dog: Watchdog::new(), scan: bt::Scanner::new().ok(), watching: false, watch_since: 0, last_burst: 0, audio_since: 0, connecting_until: 0, note_until: 0, was_default: false, mic_failed: false, first: true, last_tick: now(), awake_at: 0, heard_playing: 0, deaf_from: None, knows_playing: false, mic_live: None, mic_roles: (false, false), mic_steady: 0, mic_was: None, traced: (false, false, false, None, 0), hold, en };
     let cv = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"; let hk = windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
-    record(&format!("---- Earshot {} started. Windows build {}.{}. Bluetooth: {}", env!("CARGO_PKG_VERSION"), reg_string(hk, cv, "CurrentBuild").unwrap_or_default(), reg_dword(hk, cv, "UBR").unwrap_or(0), bt::adapter()));
+    record(&format!("---- Earshot {} started. Windows build {}.{}. Bluetooth: {}", env!("CARGO_PKG_VERSION"), reg_string(hk, cv, "CurrentBuild").unwrap_or_default(), reg_dword(hk, cv, "UBR").unwrap_or(0), bt::adapter())); record(&format!("settings: keep open {}, unfreeze {}, reconnect {}, microphone {}, bluetooth awake {}, codec {}", e.s.set.keep, e.s.set.unfreeze, e.s.set.reconnect, e.s.set.mic, e.s.awake, if e.s.plain { "SBC" } else { "AAC" }));
     loop {
         e.tick();
         let mut cmd = rx.recv_timeout(Duration::from_millis(1000));
@@ -140,33 +146,52 @@ impl Engine {
         let Some(d) = &self.dev else { return }; let (a, tx) = (d.addr, self.tx.clone());
         std::thread::spawn(move || { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } let ok = bt::hands_free_on(a) || power::request(&format!("--hands-free={a:012x}")); let _ = tx.send(Cmd::MicDone(ok)); });
     }
+    fn sound_live(&self) -> bool { self.eps().iter().any(|e| e.output && e.active()) }
+    /// Starts the connection over. The old link has to be completely gone before asking for a new
+    /// one: then sound is back in a couple of seconds instead of up to a minute.
     fn reset(&mut self) {
-        *self.hold.target.lock().unwrap() = None; self.hold.frozen.store(false, Relaxed);
-        self.link(false); sleep(1500); self.link(true);
+        let Some(addr) = self.dev.as_ref().map(|d| d.addr) else { return }; let t = now();
+        *self.hold.target.lock().unwrap() = None; self.hold.frozen.store(false, Relaxed); self.heard_playing = 0;
+        if let Some(s) = &mut self.scan { s.set(false); }
+        self.link(false); sleep(200);
+        let cut = bt::drop_link(addr); let mut i = 0;
+        while bt::linked(addr) && i < 50 { sleep(100); i += 1; }
+        record(&format!("old link closed: {}, gone after {:.1} s", if cut { "accepted" } else { "refused" }, (now() - t) as f32 / 1000.0));
+        sleep(900);
+        for turn in 0..2 {
+            if self.sound_live() { break; }
+            if turn == 0 || !bt::linked(addr) { self.link(true); }
+            for _ in 0..25 { if self.sound_live() { break; } sleep(200); }
+        }
+        record(&format!("{} {:.1} s after the reset began", if self.sound_live() { "sound live" } else { "still no sound" }, (now() - t) as f32 / 1000.0));
+        self.last_tick = now();
     }
 
     fn handle(&mut self, c: Cmd) {
         match c {
             Cmd::Connect => {
                 self.dog.user_connect(); self.connecting_until = now() + 12_000; self.s.note = None; self.s.status = Status::Connecting; self.publish();
-                if !self.link(true) { self.connecting_until = 0; self.say("Windows couldn\u{2019}t start the connection"); }
+                // Still half connected from last time: clear that out first.
+                if self.dev.as_ref().is_some_and(|d| bt::linked(d.addr)) && !self.sound_live() { self.reset(); self.connecting_until = now() + 12_000; }
+                else if !self.link(true) { self.connecting_until = 0; self.say("Windows couldn\u{2019}t start the connection"); }
             }
-            Cmd::Disconnect => { self.dog.user_disconnect(); self.connecting_until = 0; *self.hold.target.lock().unwrap() = None; self.link(false); }
+            Cmd::Disconnect => { self.dog.user_disconnect(); self.connecting_until = 0; *self.hold.target.lock().unwrap() = None; record("disconnect asked for by hand"); self.link(false); if let Some(d) = &self.dev { sleep(200); bt::drop_link(d.addr); } }
             Cmd::Set(o, v) => {
                 match o {
                     Opt::Keep => self.s.set.keep = v, Opt::Unfreeze => self.s.set.unfreeze = v, Opt::Reconnect => self.s.set.reconnect = v,
                     Opt::Switch => self.s.set.switch = v, Opt::Card => self.s.set.card = v,
-                    Opt::Mic => { self.s.set.mic = v; self.mic_failed = audio::set_mic(&self.eps(), v).is_err(); if self.mic_failed { self.s.set.mic = !v; self.say("Windows wouldn\u{2019}t change the microphone"); }
+                    Opt::Mic => { self.s.set.mic = v; let r = audio::set_mic(&self.eps(), v); self.mic_failed = r.is_err(); record(&format!("microphone switched {} by hand: {}", if v { "on" } else { "off" }, result(&r))); if self.mic_failed { self.s.set.mic = !v; self.say("Windows wouldn\u{2019}t change the microphone"); }
                         else if v { if self.s.mic_blocked { self.unblock_mic(); } else if self.mic_live.is_none() { self.link_mic(); } else if let Some(m) = &self.mic_live { let _ = audio::set_default_mic(m, false); } } }
                     Opt::Startup => { let line = startup_line(); reg_set(HKEY_CURRENT_USER, RUN, "Earshot", if v { Reg::Text(&line) } else { Reg::Gone }); self.s.startup = reg_string(HKEY_CURRENT_USER, RUN, "Earshot").is_some(); }
-                    Opt::Awake => self.ask_power(v),
+                    Opt::Awake => self.ask_power(if v { "--keep-awake=on" } else { "--keep-awake=off" }),
+                    Opt::Plain => self.ask_power(if v { "--plain-codec=on" } else { "--plain-codec=off" }),
                 }
                 self.s.set.store();
             }
             Cmd::FixAll => {
                 self.s.set.keep = true; self.s.set.unfreeze = true; self.s.set.reconnect = true;
                 self.s.set.store();
-                if !self.s.awake { self.ask_power(true); }
+                match (self.s.awake, self.s.plain) { (false, false) => self.ask_power("--keep-awake=on --plain-codec=on"), (false, true) => self.ask_power("--keep-awake=on"), (true, false) => self.ask_power("--plain-codec=on"), _ => {} }
             }
             Cmd::ResetSound => {
                 record("reset asked for by hand");
@@ -175,7 +200,9 @@ impl Engine {
             }
             Cmd::MicDone(ok) => { record(&format!("hands-free service on: {ok}")); if ok { sleep(1500); self.link_mic(); } else { self.say("Windows wouldn\u{2019}t switch their mic on"); } }
             Cmd::Pinned => { self.s.set.pinned = true; self.s.set.store(); }
-            Cmd::PowerDone(ok) => { self.s.power_busy = false; self.s.awake = power::awake(); if !ok { self.say("Bluetooth power setting wasn\u{2019}t changed"); } }
+            Cmd::PowerDone(ok) => { self.s.power_busy = false; self.s.awake = power::awake(); let p = power::plain_codec();
+                if p != self.s.plain { self.s.plain = p; let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()); let _ = std::fs::write(folder().join("codec-changed.txt"), t.to_string()); self.s.restart = codec_waiting(); record(if p { "codec set to SBC, waiting for a restart" } else { "codec set back, waiting for a restart" }); }
+                if !ok { self.say("Bluetooth power setting wasn\u{2019}t changed"); } }
             Cmd::RestartRadio => if !self.s.radio_busy {
                 self.s.radio_busy = true; let tx = self.tx.clone();
                 std::thread::spawn(move || { unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); } let _ = tx.send(Cmd::RadioDone(bt::restart_radio().is_ok())); });
@@ -189,10 +216,10 @@ impl Engine {
         }
         self.publish();
     }
-    fn ask_power(&mut self, v: bool) {
+    fn ask_power(&mut self, job: &'static str) {
         if self.s.power_busy { return; }
         self.s.power_busy = true; let tx = self.tx.clone();
-        std::thread::spawn(move || { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } let _ = tx.send(Cmd::PowerDone(power::request(if v { "--keep-awake=on" } else { "--keep-awake=off" }))); });
+        std::thread::spawn(move || { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } let _ = tx.send(Cmd::PowerDone(power::request(job))); });
     }
 
     fn choose(&mut self) {
@@ -221,7 +248,7 @@ impl Engine {
         if t - self.last_tick > 6_000 { self.dog.woke(); self.listed_at = 0; }
         self.last_tick = t;
         self.choose();
-        if self.awake_at == 0 || t - self.awake_at > 30_000 { self.awake_at = t; if !self.s.power_busy { self.s.awake = power::awake(); } }
+        if self.awake_at == 0 || t - self.awake_at > 30_000 { self.awake_at = t; if !self.s.power_busy { self.s.awake = power::awake(); self.s.plain = power::plain_codec(); self.s.restart = codec_waiting(); } }
         if self.s.note.is_some() && t > self.note_until { self.s.note = None; }
         let Some(dev) = self.dev.clone() else {
             self.s.status = if self.radio { Status::NoDevice } else { Status::RadioOff };
@@ -241,8 +268,17 @@ impl Engine {
             b.case = b.case.or(self.s.battery.case); b.left = b.left.or(self.s.battery.left); b.right = b.right.or(self.s.battery.right);
             self.s.battery = b; self.s.in_case = ad.both_in_case && t.saturating_sub(at) < 60_000;
         }
+        // The buds say in their broadcast whether sound is reaching them. If Windows is sending it and
+        // several fresh broadcasts say nothing is arriving, the link is dead even though it looks fine.
+        let streaming = self.hold.holding.load(Relaxed) && !self.hold.frozen.load(Relaxed) && user.is_none();
+        if let Some((a, at, _)) = seen.filter(|(_, at, _)| t.saturating_sub(*at) < 1_500) {
+            if a.busy { self.heard_playing = at; self.knows_playing = true; self.deaf_from = None; } else if streaming { self.deaf_from.get_or_insert(t); }
+        } else if t.saturating_sub(seen.map_or(0, |s| s.1)) > 4_000 { self.deaf_from = None; }
+        if !streaming { self.deaf_from = None; }
+        let deaf = self.knows_playing && self.deaf_from.is_some_and(|d| t - d > 6_000);
+        if deaf { record("Windows is sending sound but the buds say none is arriving"); self.deaf_from = None; }
         let acts = self.dog.tick(Input {
-            now: t, audio: out.is_some(), link: linked && !switched_off && !self.s.radio_busy && t > self.connecting_until, frozen: self.hold.frozen.load(Relaxed),
+            now: t, audio: out.is_some(), link: linked && !switched_off && !self.s.radio_busy && t > self.connecting_until, frozen: self.hold.frozen.load(Relaxed) || deaf,
             seen: seen.map(|(a, at, _)| Seen { age: t.saturating_sub(at), both_in_case: a.both_in_case, busy: a.busy }),
             reconnect: self.s.set.reconnect && self.radio && !self.s.radio_busy, unfreeze: self.s.set.unfreeze,
             mic_busy: user.is_some(), mic_missing: self.s.set.mic && !self.mic_failed && mic.is_none() && eps.iter().any(|e| !e.output),
@@ -257,7 +293,8 @@ impl Engine {
             if !acts.iter().any(|a| matches!(a, Out::Connected | Out::Recovered(..))) { self.was_default = audio::default_output(&self.en).as_ref() == Some(&o.id); }
         } else { *self.hold.target.lock().unwrap() = None; }
         // Windows brings the microphone back after updates and re-pairing, so check each time.
-        if !self.s.set.mic && !self.mic_failed && audio::mic_on(&eps) == Some(true) { self.mic_failed = audio::set_mic(&eps, false).is_err(); }
+        // It also has to be switched back on if it was off when the setting changed.
+        if !self.mic_failed && audio::mic_on(&eps) == Some(!self.s.set.mic) { let r = audio::set_mic(&eps, self.s.set.mic); self.mic_failed = r.is_err(); record(&format!("microphone set to {}: {}", if self.s.set.mic { "on" } else { "off" }, result(&r))); }
 
         // The microphone can turn up a few seconds after the sound does. When it appears, make it
         // the one for calls, or give back whatever it was before a drop.
@@ -309,10 +346,12 @@ impl Engine {
             else if self.dog.recovering() && self.s.set.reconnect { Status::Reconnecting } else if t < self.connecting_until { Status::Connecting } else { Status::Disconnected };
         if before == Status::Connecting && self.s.status == Status::Disconnected && self.s.note.is_none() { self.say("Couldn\u{2019}t reach them. Take them out of the case nearby."); }
 
-        // Short listening bursts while music plays; continuous only when it can't get in the way.
+        // Listening shares the radio with the sound, and some adapters stutter when asked to do both.
+        // So: right after connecting, when the card is opened, and when nothing is playing.
         let up = self.s.status == Status::Connected;
-        let burst = up && (t - self.audio_since < 8_000 || t - self.last_burst < 4_000 || { let due = t - self.last_burst > 120_000; if due { self.last_burst = t; } due });
-        let scan = self.radio && (self.dog.needs_scan() || burst || (self.watching && (!up || t - self.watch_since < 15_000)));
+        let quiet = t.saturating_sub(self.hold.last_sound.load(Relaxed)) > 20_000;
+        let burst = up && (t - self.audio_since < 15_000 || (quiet && (t - self.last_burst < 4_000 || { let due = t - self.last_burst > 120_000; if due { self.last_burst = t; } due })));
+        let scan = self.radio && (self.dog.needs_scan() || burst || (self.watching && (!up || t - self.watch_since < 6_000)));
         if let Some(s) = &mut self.scan { s.set(scan); }
 
         let trace = (out.is_some(), linked, mic.is_some(), Some(self.s.status), self.hold.holding.load(Relaxed) as i32 + 2 * self.hold.frozen.load(Relaxed) as i32);

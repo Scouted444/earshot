@@ -174,7 +174,10 @@ pub enum Phase {
     Away { since: u64, next: u64, cause: Cause },
 }
 
-const WAITS: [u64; 6] = [4_000, 6_000, 10_000, 15_000, 30_000, 45_000];
+const WAITS: [u64; 6] = [8_000, 10_000, 12_000, 15_000, 30_000, 45_000];
+/// AirPods often come back by themselves, and Windows needs a few seconds to bring the sound up
+/// once they do. Interrupting that starts it all over again, so leave a fresh link alone this long.
+const SETTLE: u64 = 12_000;
 const AWAY_FOR: u64 = 30 * 60_000;
 
 pub struct Watchdog {
@@ -193,12 +196,13 @@ pub struct Watchdog {
     call_clock: bool,
     nomic_at: Option<u64>,
     nomic_tries: u32,
+    link_at: Option<u64>,
 }
 impl Default for Watchdog { fn default() -> Self { Self::new() } }
 
 impl Watchdog {
     pub fn new() -> Self {
-        Self { phase: Phase::Idle, hands_off: false, gone_at: None, silent_at: None, silent_tries: 0, resets: vec![], recovered_at: 0, quick: 0, mic_since: None, mic_until: 0, call_clock: false, nomic_at: None, nomic_tries: 0 }
+        Self { phase: Phase::Idle, hands_off: false, gone_at: None, silent_at: None, silent_tries: 0, resets: vec![], recovered_at: 0, quick: 0, mic_since: None, mic_until: 0, call_clock: false, nomic_at: None, nomic_tries: 0, link_at: None }
     }
     pub fn user_connect(&mut self) { self.hands_off = false; self.quick = 0; self.silent_tries = 0; self.silent_at = None; self.nomic_tries = 0; self.nomic_at = None; }
     pub fn user_disconnect(&mut self) { self.hands_off = true; self.phase = Phase::Idle; self.gone_at = None; }
@@ -220,6 +224,7 @@ impl Watchdog {
     pub fn tick(&mut self, i: Input) -> Vec<Out> {
         let mut out = vec![];
         let frozen = self.frozen(&i);
+        if i.link { self.link_at.get_or_insert(i.now); } else { self.link_at = None; }
         let fresh = i.seen.filter(|s| s.age < 5_000);
         match self.phase {
             Phase::Idle => {
@@ -228,7 +233,7 @@ impl Watchdog {
                 } else if i.link && !self.hands_off {
                     // Connected according to Windows, but there is no sound output.
                     let t = *self.silent_at.get_or_insert(i.now);
-                    if i.now.saturating_sub(t) >= 8_000 && i.unfreeze && self.silent_tries < 3 {
+                    if i.now.saturating_sub(t) > SETTLE && i.unfreeze && self.silent_tries < 3 {
                         if self.silent_tries == 0 { out.push(Out::Dropped(Cause::NoSound)); }
                         self.silent_tries += 1; self.silent_at = Some(i.now + 12_000);
                         out.push(Out::Reset);
@@ -245,7 +250,7 @@ impl Watchdog {
                         self.resets.retain(|t| i.now - t < 300_000);
                         if self.resets.len() < 3 {
                             self.resets.push(i.now);
-                            self.phase = Phase::Down { since: i.now, tries: 1, next: i.now + 7_000, cause: Cause::Froze };
+                            self.phase = Phase::Down { since: i.now, tries: 1, next: i.now + SETTLE, cause: Cause::Froze };
                             out.push(Out::Dropped(Cause::Froze)); out.push(Out::Reset);
                         }
                         return out;
@@ -257,7 +262,7 @@ impl Watchdog {
                     if i.now - since < 6_000 || i.now - t < 6_000 { return out; }
                     match self.nomic_tries {
                         0 | 1 => { self.nomic_tries += 1; self.nomic_at = Some(i.now); out.push(Out::ConnectMic); }
-                        2 if i.quiet => { self.nomic_tries += 1; self.nomic_at = None; self.phase = Phase::Down { since: i.now, tries: 1, next: i.now + 7_000, cause: Cause::NoMic }; out.push(Out::Dropped(Cause::NoMic)); out.push(Out::Reset); }
+                        2 if i.quiet => { self.nomic_tries += 1; self.nomic_at = None; self.phase = Phase::Down { since: i.now, tries: 1, next: i.now + SETTLE, cause: Cause::NoMic }; out.push(Out::Dropped(Cause::NoMic)); out.push(Out::Reset); }
                         _ => {}
                     }
                 } else {
@@ -288,8 +293,10 @@ impl Watchdog {
                 if i.now >= next || (tries == 0 && here) {
                     if tries == 0 { out.push(Out::Dropped(cause)); }
                     if !i.reconnect { self.phase = Phase::Idle; return out; }
+                    // Already coming back: let it finish.
+                    if let Some(t) = self.link_at { if i.now - t < SETTLE { self.phase = Phase::Down { since, tries: tries.max(1), next: t + SETTLE, cause }; return out; } }
                     if tries as usize >= WAITS.len() { self.phase = Phase::Away { since, next: i.now + 15_000, cause }; return out; }
-                    out.push(if i.link && tries > 0 { Out::Reset } else { Out::Reconnect });
+                    out.push(if i.link { self.link_at = None; Out::Reset } else { Out::Reconnect });
                     self.phase = Phase::Down { since, tries: tries + 1, next: i.now + WAITS[tries as usize], cause };
                 }
             }
@@ -368,6 +375,16 @@ mod tests {
         assert_eq!(w.count(Out::Reconnect), 1); assert_eq!(w.count(Out::Dropped(Cause::LinkLost)), 1);
         w.up(); w.run(2);
         assert!(w.log.iter().any(|x| matches!(x.1, Out::Recovered(Cause::LinkLost, ms) if ms < 9_000)));
+    }
+    /// From a real log: the link came back 3 s after the drop, but the sound needed longer.
+    #[test] fn leaves_a_returning_link_alone() {
+        let mut w = World::new(); w.down(); w.seen(false, false); w.run(3); w.i.link = true; w.run(9);
+        assert_eq!(w.count(Out::Reset) + w.count(Out::Reconnect), 0);
+        w.up(); w.run(2); assert!(w.log.iter().any(|x| matches!(x.1, Out::Recovered(..))));
+    }
+    #[test] fn restarts_a_link_that_never_gets_sound() {
+        let mut w = World::new(); w.down(); w.seen(false, false); w.run(3); w.i.link = true; w.run(16); assert_eq!(w.count(Out::Reset), 1);
+        w.run(8); assert_eq!(w.count(Out::Reset), 1);
     }
     #[test] fn case_is_not_a_drop() {
         let mut w = World::new(); w.down(); w.run(2); w.seen(true, false); w.run(120);

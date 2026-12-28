@@ -58,6 +58,25 @@ pub fn paired() -> Vec<Device> {
     out
 }
 
+/// Ends the whole Bluetooth connection to these buds at once, rather than only its sound part.
+/// A new connection made while the old one lingers can take most of a minute to carry sound.
+pub fn drop_link(addr: u64) -> bool {
+    const DISCONNECT: u32 = 0x0041_000C; // IOCTL_BTH_DISCONNECT_DEVICE
+    unsafe {
+        let p = BLUETOOTH_FIND_RADIO_PARAMS { dwSize: size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32 };
+        let mut h = Default::default(); let mut any = false;
+        let Ok(f) = BluetoothFindFirstRadio(&p, &mut h) else { return false };
+        loop {
+            let mut n = 0u32;
+            any |= windows::Win32::System::IO::DeviceIoControl(h, DISCONNECT, Some(&addr as *const u64 as _), 8, None, 0, Some(&mut n), None).is_ok();
+            let _ = CloseHandle(h);
+            if BluetoothFindNextRadio(f, &mut h).is_err() { break; }
+        }
+        let _ = BluetoothFindRadioClose(f);
+        any
+    }
+}
+
 const HANDS_FREE: GUID = GUID::from_u128(0x0000111E_0000_1000_8000_00805F9B34FB);
 /// Switches Windows' hands-free service on for these buds. That service is what gives them a
 /// microphone. True if it's on afterwards.

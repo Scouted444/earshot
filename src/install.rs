@@ -78,7 +78,7 @@ fn install(startup: bool, desktop: bool) -> std::result::Result<(), String> {
 fn remove(wipe: bool) -> std::result::Result<(), String> {
     if !close_running() { return Err("Earshot is still running. Quit it from the tray icon, then try again.".into()); }
     if !Settings::load().mic { if let Ok(e) = audio::enumerator() { for d in bt::paired() { let _ = audio::set_mic(&audio::endpoints(&e, d.container, d.addr), true); } } }
-    if power::changed() && !power::request("--keep-awake=off") { return Err("Windows needs permission to put the Bluetooth power setting back. Try again and choose Yes.".into()); }
+    if power::changed() && !power::request("--keep-awake=off --plain-codec=off") { return Err("Windows needs permission to put the Bluetooth power setting back. Try again and choose Yes.".into()); }
     let mut last = None;
     for i in 0..12 { match std::fs::remove_file(exe()) { Ok(_) => { last = None; break; } Err(e) if e.kind() == std::io::ErrorKind::NotFound => { last = None; break; } Err(e) => { last = Some(e); sleep(200 + i * 100); } } }
     if let Some(e) = last { return Err(format!("Couldn\u{2019}t delete the app. {e}")); }
@@ -86,7 +86,7 @@ fn remove(wipe: bool) -> std::result::Result<(), String> {
     for l in links().into_iter().flatten() { let _ = std::fs::remove_file(l); }
     reg_set(HKEY_CURRENT_USER, RUN, "Earshot", Reg::Gone); let k = wide(KEY);
     unsafe { let _ = windows::Win32::System::Registry::RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr())); }
-    if wipe { for f in ["settings.txt", "dropouts.csv", "log.txt", "log-older.txt"] { let _ = std::fs::remove_file(folder().join(f)); } let _ = std::fs::remove_dir(folder()); }
+    if wipe { for f in ["settings.txt", "dropouts.csv", "log.txt", "log-older.txt", "codec-changed.txt"] { let _ = std::fs::remove_file(folder().join(f)); } let _ = std::fs::remove_dir(folder()); }
     Ok(())
 }
 
